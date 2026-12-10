@@ -38,12 +38,16 @@
 5. **极端风险分归一不变量**：输入得分跨度达到 `[-1e5, +1e5]` 时，活跃温区归一权重全部有限且总和为 `1.0 ± 1e-12`，空温区权重恒为 `0.0`。
 6. **幂等提交与精确撤回不变量**：重复提交相同 `(batch_key, rule_version)` 不改变检查点摘要；提交批次 B 后再撤回 B，检查点摘要必须恢复至提交 B 之前的原值。
 7. **乐观锁与回滚隔离不变量**：使用过期 `expected_lock_epoch` 触发提交或版本切换必须返回 `OptimisticLockError`（HTTP `409`）；切换并回滚规则版本后，目标版本检查点与阀门累积器不受其他版本写入污染。
+8. **过烧隔离反事实不变量（批次接口）**：同一批次经 `calcine_drift_guard` 判定 `isolated_zones=[Z]` 后，编排层有效 `tiers`（摘要集合、`tiers.digest`、逐 tier 统计）与健康区阀门步进（`global_grad_norm`、`clip_factor`、各健康区 `raw/clipped/new` 值与 `valve_state.openings_pct`）必须与“同一输入删除 Z 区全部样本后的全新对照运行”逐位相等（浮点最大绝对差 `0.0`）。隔离区自身的梯度不得进入健康区共享 L2 范数限幅；原始 `deck_commits`/`tier_checkpoints` 账本保持完整，隔离通过 `zone_isolations` 注册表与有效视图过滤实施。
+9. **隔离持久化与解除不变量**：隔离记录以 `(rule_version, zone_id)` 持久化于 `zone_isolations`（`status=active|released`，含原因、证据 JSON、首/最近批次与时间戳）。用同一文件 `--db` 重启编排器后，所有 `active` 隔离必须自动恢复并继续从有效汇总/阀梯度中剔除；隔离为粘性，只有显式 release 才转为 `released` 并使该区重新进入有效视图。该路径仅维护固定 `(zone, deck)` 桶与固定行数注册表，内存为 O(Z·D)，不得随样本数增长。
+10. **干预裁决可解释不变量**：`intervention_arbiter` 对每个温区输出确定性动作 `reduce_steam | wait_for_samples | maintain` 与隧道级 `intervene_now | wait_for_samples | maintain`；每个决策必须携带非空 `basis` 证据链，引用规则阈值、实测温度/风险分/湿份缺口与样本完整度。确认越限或已隔离 → `reduce_steam`（默认保护性步长 −2.0 个百分点并夹于 `[min,max]_opening_pct`）；温度逼近上限（默认余量 ≤3°C）但未越限、完整度 <0.75 且平均湿份高于目标 ≥1.0 个百分点 → `wait_for_samples` 并给出升级触发条件；其余 → `maintain`。相同输入两次裁决的 JSON 必须完全一致。
 
 ## 3. CLI 命令规范
 
 - `python3 -m gypsum_tunnel_align.cli demo [--seed 9909] [--db :memory:]`
 - `python3 -m gypsum_tunnel_align.cli bench [--items 800] [--batches 8] [--seed 9909]`
 - `python3 -m gypsum_tunnel_align.cli fault-replay [--seed 9909]`（别名：`fuzz`）
+- `python3 -m gypsum_tunnel_align.cli arbitrate [--seed 9909] [--db :memory:]`（别名：`intervene`、`adjudicate`）
 - `python3 -m gypsum_tunnel_align.cli serve [--host 0.0.0.0] [--port 8000] [--db :memory:]`
 
 ## 4. HTTP 接口契约
@@ -54,7 +58,22 @@
 - `GET /api/v1/dryer/state[?rule_version=...]` -> `200 OK`
 - `GET /api/v1/dryer/reconcile[?rule_version=...]` -> `200 OK`
 - `POST /api/v1/dryer/rollback` -> `200 OK` / `400 Bad Request` / `404 Not Found` / `409 Conflict`
+- `GET /api/v1/dryer/isolation[?rule_version=...]` -> `200 OK`
+- `POST /api/v1/dryer/isolation/release` -> `200 OK` / `400 Bad Request` / `404 Not Found`
+- `GET /api/v1/dryer/intervention[?rule_version=...]` -> `200 OK`
+- `POST /api/v1/dryer/arbitrate` -> `200 OK` / `400 Bad Request`
 - 未知路径 -> `404 Not Found`
+
+### 4.1 批次提交响应中的隔离与裁决块
+
+`POST /api/v1/dryer/decks` 成功响应在既有字段之外包含：
+
+- `tiers`：隔离生效后的有效快照（不含 `isolation.active_isolated_zones` 中的温区）；`raw_tiers` 为原始账本视图。
+- `isolated_zones`：当前强制执行的隔离温区列表（持久化活跃集 ∪ 本批检测集）。
+- `isolation`：`{rule_version, enforced, persisted, active_isolated_zones, newly_isolated_zones, released_zones, effective_tier_digest, records[]}`。
+- `intervention`：`InterventionArbitrationReport.to_dict()` 外加 `applied_actions`（实际写入阀控制器的保护性动作）与 `protective_valve_actions`；其中 `decisions[].basis` 与顶层 `basis` 为中文依据链。
+
+请求体可选字段：`expected_sample_count`（或 `expected_records`，用于完整度裁决）、`enforce_isolation`（默认 `true`）、`watermark_ts`、`expected_lock_epoch`、`apply_valve_step`、`action="retract"`。
 
 ## 5. 二期扩展契约预留
 

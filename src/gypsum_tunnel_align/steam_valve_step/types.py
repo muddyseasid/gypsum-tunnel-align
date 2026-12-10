@@ -45,6 +45,39 @@ class ZoneValveUpdate:
 
 
 @dataclass(frozen=True, slots=True)
+class ProtectiveValveAction:
+    """Discrete safety adjustment commanded by the intervention arbiter.
+
+    Unlike gradient steps, protective actions target a specific (usually isolated
+    over-bake) zone directly and never participate in the shared L2 clipping that
+    couples healthy zones.
+    """
+
+    zone_id: str
+    action: str
+    urgency: str
+    commanded_delta_pct: float
+    prev_opening_pct: float
+    new_opening_pct: float
+    applied_delta_pct: float
+    reason: str
+    basis: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "zone_id": self.zone_id,
+            "action": self.action,
+            "urgency": self.urgency,
+            "commanded_delta_pct": self.commanded_delta_pct,
+            "prev_opening_pct": self.prev_opening_pct,
+            "new_opening_pct": self.new_opening_pct,
+            "applied_delta_pct": self.applied_delta_pct,
+            "reason": self.reason,
+            "basis": list(self.basis),
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class ValveAccumState:
     """Snapshot of pending integer-scaled micro-batch valve gradients for one rule version."""
 

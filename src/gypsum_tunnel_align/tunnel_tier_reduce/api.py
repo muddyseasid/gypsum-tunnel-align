@@ -144,6 +144,28 @@ def merge_tier_maps(
     return _build_snapshot(rule_version, merged)
 
 
+def filter_snapshot_zones(
+    snapshot: TierReductionSnapshot,
+    excluded_zones: Iterable[str],
+    rule_version: str | None = None,
+) -> TierReductionSnapshot:
+    """Return a copy of ``snapshot`` with every tier of ``excluded_zones`` removed.
+
+    The rebuilt snapshot is bit-for-bit the same reduction as a run that never
+    received any sample from the excluded zones (same integer accumulators, same
+    materialized summaries and digest). Used to enforce durable over-bake zone
+    isolation on top of the raw committed ledger without rewriting history.
+    """
+    target_rule = rule_version or snapshot.rule_version
+    excluded = set(excluded_zones)
+    filtered = {
+        key: acc
+        for key, acc in snapshot.accumulators.items()
+        if acc.zone_id not in excluded and acc.active_count > 0
+    }
+    return _build_snapshot(target_rule, filtered)
+
+
 def retract_tier_maps(
     base_map: Mapping[tuple[str, int], TierAccumulator],
     delta_map: Mapping[tuple[str, int], TierAccumulator],

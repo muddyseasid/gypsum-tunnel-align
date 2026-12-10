@@ -13,6 +13,7 @@ from gypsum_tunnel_align.dryer_ckpt_store.types import (
     RuleVersionNotFoundError,
     TierCheckpointRow,
     TierDeltaPayload,
+    ZoneIsolationRecord,
 )
 
 __all__ = [
@@ -26,4 +27,5 @@ __all__ = [
     "RuleVersionNotFoundError",
     "TierCheckpointRow",
     "TierDeltaPayload",
+    "ZoneIsolationRecord",
 ]

@@ -38,6 +38,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     fault_p.add_argument("--seed", type=int, default=9909, help="Deterministic RNG seed")
 
+    arb_p = sub.add_parser(
+        "arbitrate",
+        aliases=["intervene", "adjudicate", "intervention", "arbitration", "decide"],
+        help="Adjudicate wait-for-samples vs early steam reduction with evidence basis",
+    )
+    arb_p.add_argument("--seed", type=int, default=9909, help="Deterministic scenario seed")
+    arb_p.add_argument("--db", type=str, default=":memory:", help="SQLite checkpoint path")
+
     serve_p = sub.add_parser("serve", help="Start pure-stdlib HTTP alignment API server")
     serve_p.add_argument("--host", type=str, default="0.0.0.0", help="Bind host")
     serve_p.add_argument("--port", type=int, default=8000, help="Bind port")
@@ -70,6 +78,16 @@ def run_cli(argv: Sequence[str] | None = None) -> tuple[int, dict[str, object] |
     if args.command in ("fault-replay", "fuzz"):
         rep = run_fault_replay(seed=args.seed)
         return (0 if rep.all_passed else 1, rep.to_dict())
+
+    if args.command in (
+        "arbitrate", "intervene", "adjudicate", "intervention", "arbitration", "decide",
+    ):
+        orch = GypsumTunnelOrchestrator(db_path=args.db)
+        try:
+            payload = orch.run_intervention_demo(seed=args.seed)
+            return (0, payload)
+        finally:
+            orch.close()
 
     if args.command == "serve":
         orch = GypsumTunnelOrchestrator(db_path=args.db)

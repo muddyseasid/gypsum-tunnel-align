@@ -39,6 +39,26 @@ API_ROUTES: tuple[dict[str, str], ...] = (
         "path": "/api/v1/dryer/rollback",
         "summary": "Switch or roll back active dryer rule version with optimistic locking",
     },
+    {
+        "method": "GET",
+        "path": "/api/v1/dryer/isolation",
+        "summary": "List durable zone isolation lifecycle records (active and released)",
+    },
+    {
+        "method": "POST",
+        "path": "/api/v1/dryer/isolation/release",
+        "summary": "Lift a persistent over-bake zone isolation so the zone re-enters summaries",
+    },
+    {
+        "method": "GET",
+        "path": "/api/v1/dryer/intervention",
+        "summary": "Current deterministic wait-vs-reduce-steam arbitration with evidence basis",
+    },
+    {
+        "method": "POST",
+        "path": "/api/v1/dryer/arbitrate",
+        "summary": "Adjudicate intervention timing for raw samples without committing a batch",
+    },
 )
 
 
@@ -80,6 +100,28 @@ class DryerHTTPDispatcher:
                 return self._handle_post_decks(body)
             if upper_method == "POST" and path == "/api/v1/dryer/rollback":
                 return self._handle_post_rollback(body)
+            if upper_method == "GET" and path == "/api/v1/dryer/isolation":
+                rule_version = query.get("rule_version", [None])[0]
+                return (
+                    HTTPStatus.OK,
+                    {
+                        "rule_version": rule_version
+                        or self._orchestrator.store.get_active_rule().rule_version,
+                        "isolations": self._orchestrator.list_isolations(rule_version=rule_version),
+                    },
+                )
+            if upper_method == "POST" and path == "/api/v1/dryer/isolation/release":
+                return self._handle_post_isolation_release(body)
+            if upper_method == "GET" and path in (
+                "/api/v1/dryer/intervention", "/api/v1/dryer/arbitration",
+            ):
+                rule_version = query.get("rule_version", [None])[0]
+                state = self._orchestrator.get_state(rule_version=rule_version)
+                return (HTTPStatus.OK, state["intervention"])
+            if upper_method == "POST" and path in (
+                "/api/v1/dryer/arbitrate", "/api/v1/dryer/intervene",
+            ):
+                return self._handle_post_arbitrate(body)
             return (
                 HTTPStatus.NOT_FOUND,
                 {"error": "not_found", "method": upper_method, "path": path},
@@ -126,14 +168,55 @@ class DryerHTTPDispatcher:
         epoch_raw = payload.get("expected_lock_epoch")
         expected_epoch = None if epoch_raw is None else int(epoch_raw)
         apply_step = bool(payload.get("apply_valve_step", True))
+        expected_count_raw = payload.get("expected_sample_count", payload.get("expected_records"))
+        expected_sample_count = None if expected_count_raw is None else int(expected_count_raw)
+        enforce_isolation = bool(payload.get("enforce_isolation", True))
         res = self._orchestrator.submit_deck_batch(
             batch_key=batch_key,
             samples=samples,
             watermark_ts=watermark_ts,
             expected_lock_epoch=expected_epoch,
             apply_valve_step=apply_step,
+            expected_sample_count=expected_sample_count,
+            enforce_isolation=enforce_isolation,
         )
         return (HTTPStatus.OK, res)
+
+    def _handle_post_isolation_release(self, body: bytes | None) -> tuple[int, dict[str, Any]]:
+        payload = self._parse_json_body(body)
+        zone_id = str(payload.get("zone_id", "")).strip()
+        if not zone_id:
+            raise ValueError("zone_id is required")
+        rule_version = payload.get("rule_version")
+        reason = str(payload.get("release_reason", payload.get("reason", "operator_release")))
+        try:
+            res = self._orchestrator.release_zone_isolation(
+                zone_id=zone_id,
+                rule_version=None if rule_version is None else str(rule_version),
+                release_reason=reason,
+            )
+        except KeyError as exc:
+            return (HTTPStatus.NOT_FOUND, {"error": "isolation_not_found", "detail": str(exc)})
+        return (HTTPStatus.OK, res)
+
+    def _handle_post_arbitrate(self, body: bytes | None) -> tuple[int, dict[str, Any]]:
+        payload = self._parse_json_body(body)
+        raw_samples = payload.get("samples")
+        if not isinstance(raw_samples, list) or not raw_samples:
+            raise ValueError("samples must be a non-empty JSON array")
+        samples = [sample_from_dict(item) for item in raw_samples]
+        watermark_raw = payload.get("watermark_ts")
+        watermark_ts = None if watermark_raw is None else int(watermark_raw)
+        expected_count_raw = payload.get("expected_sample_count", payload.get("expected_records"))
+        expected_sample_count = None if expected_count_raw is None else int(expected_count_raw)
+        rule_version = payload.get("rule_version")
+        report = self._orchestrator.arbitrate_samples(
+            samples,
+            rule_version=None if rule_version is None else str(rule_version),
+            watermark_ts=watermark_ts,
+            expected_sample_count=expected_sample_count,
+        )
+        return (HTTPStatus.OK, report)
 
     def _handle_post_rollback(self, body: bytes | None) -> tuple[int, dict[str, Any]]:
         payload = self._parse_json_body(body)

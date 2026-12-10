@@ -8,7 +8,7 @@ import hashlib
 import json
 import sqlite3
 import threading
-from typing import Iterator, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 from gypsum_tunnel_align.dryer_ckpt_store.types import (
     CommitOutcome,
@@ -18,6 +18,7 @@ from gypsum_tunnel_align.dryer_ckpt_store.types import (
     RuleVersionNotFoundError,
     TierCheckpointRow,
     TierDeltaPayload,
+    ZoneIsolationRecord,
 )
 
 DEFAULT_RULE_V1 = DryerRuleVersion("v1.0-std-gypsum", 12.5, 175.0, 0.05, 4.0, 2.5, True, 1)
@@ -43,6 +44,24 @@ CREATE TABLE IF NOT EXISTS tier_checkpoints (
     updated_at TEXT NOT NULL, PRIMARY KEY (rule_version, zone_id, deck_level),
     FOREIGN KEY (rule_version) REFERENCES dryer_rule_versions(rule_version)
 );
+CREATE TABLE IF NOT EXISTS zone_isolations (
+    rule_version TEXT NOT NULL,
+    zone_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    reason TEXT NOT NULL,
+    detail_json TEXT NOT NULL DEFAULT '{}',
+    first_batch_key TEXT NOT NULL DEFAULT '',
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    released_at TEXT,
+    release_reason TEXT,
+    observation_count INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (rule_version, zone_id),
+    FOREIGN KEY (rule_version) REFERENCES dryer_rule_versions(rule_version)
+);
+CREATE INDEX IF NOT EXISTS idx_zone_isolations_active
+    ON zone_isolations(rule_version, status);
 """
 
 
@@ -244,3 +263,116 @@ class DryerCheckpointStore:
     def version_digest(self, rule_version: str) -> str:
         with self._lock:
             return self._compute_version_digest(self._conn, rule_version)
+
+    # ------------------------------------------------------------------
+    # Durable zone isolation lifecycle (survives sampling interruption/restart)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _to_isolation_record(r: sqlite3.Row) -> ZoneIsolationRecord:
+        return ZoneIsolationRecord(
+            rule_version=str(r["rule_version"]),
+            zone_id=str(r["zone_id"]),
+            status=str(r["status"]),
+            reason=str(r["reason"]),
+            detail_json=str(r["detail_json"]),
+            first_batch_key=str(r["first_batch_key"]),
+            first_seen_at=str(r["first_seen_at"]),
+            last_seen_at=str(r["last_seen_at"]),
+            released_at=None if r["released_at"] is None else str(r["released_at"]),
+            release_reason=None if r["release_reason"] is None else str(r["release_reason"]),
+            observation_count=int(r["observation_count"]),
+            updated_at=str(r["updated_at"]),
+        )
+
+    def upsert_zone_isolation(
+        self,
+        rule_version: str,
+        zone_id: str,
+        reason: str,
+        detail: Mapping[str, Any] | None = None,
+        batch_key: str = "",
+    ) -> ZoneIsolationRecord:
+        """Record (or refresh) an active zone isolation.
+
+        A previously released zone is re-activated when new over-bake evidence is
+        observed. Repeated observations of an already-active isolation only refresh
+        the evidence and increment the observation counter; the first-seen audit
+        fields are preserved.
+        """
+        now = _utc_now()
+        detail_json = json.dumps(detail or {}, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        with self._immediate_tx() as conn:
+            existing = conn.execute(
+                "SELECT * FROM zone_isolations WHERE rule_version=? AND zone_id=?",
+                (rule_version, zone_id),
+            ).fetchone()
+            if existing is None:
+                conn.execute(
+                    "INSERT INTO zone_isolations VALUES (?,?, 'active', ?, ?, ?, ?, ?, NULL, NULL, 1, ?)",
+                    (rule_version, zone_id, reason, detail_json, batch_key, now, now, now),
+                )
+            else:
+                conn.execute(
+                    "UPDATE zone_isolations SET status='active', reason=?, detail_json=?, "
+                    "last_seen_at=?, released_at=NULL, release_reason=NULL, "
+                    "observation_count=observation_count+1, updated_at=? "
+                    "WHERE rule_version=? AND zone_id=?",
+                    (reason, detail_json, now, now, rule_version, zone_id),
+                )
+            row = conn.execute(
+                "SELECT * FROM zone_isolations WHERE rule_version=? AND zone_id=?",
+                (rule_version, zone_id),
+            ).fetchone()
+            return self._to_isolation_record(row)
+
+    def release_zone_isolation(
+        self, rule_version: str, zone_id: str, release_reason: str = "operator_release"
+    ) -> ZoneIsolationRecord | None:
+        """Mark an active isolation as lifted. Returns None when no record exists."""
+        now = _utc_now()
+        with self._immediate_tx() as conn:
+            existing = conn.execute(
+                "SELECT * FROM zone_isolations WHERE rule_version=? AND zone_id=?",
+                (rule_version, zone_id),
+            ).fetchone()
+            if existing is None:
+                return None
+            if str(existing["status"]) == "active":
+                conn.execute(
+                    "UPDATE zone_isolations SET status='released', released_at=?, release_reason=?, updated_at=? "
+                    "WHERE rule_version=? AND zone_id=?",
+                    (now, release_reason, now, rule_version, zone_id),
+                )
+            row = conn.execute(
+                "SELECT * FROM zone_isolations WHERE rule_version=? AND zone_id=?",
+                (rule_version, zone_id),
+            ).fetchone()
+            return self._to_isolation_record(row)
+
+    def list_zone_isolations(
+        self, rule_version: str | None = None, status: str | None = None
+    ) -> tuple[ZoneIsolationRecord, ...]:
+        """List isolation records ordered by rule version and zone id."""
+        with self._lock:
+            sql = "SELECT * FROM zone_isolations"
+            clauses: list[str] = []
+            params: list[object] = []
+            if rule_version is not None:
+                clauses.append("rule_version=?")
+                params.append(rule_version)
+            if status is not None:
+                clauses.append("status=?")
+                params.append(status)
+            if clauses:
+                sql += " WHERE " + " AND ".join(clauses)
+            sql += " ORDER BY rule_version ASC, zone_id ASC"
+            rows = self._conn.execute(sql, params).fetchall()
+            return tuple(self._to_isolation_record(r) for r in rows)
+
+    def active_isolated_zones(self, rule_version: str) -> tuple[str, ...]:
+        """Return the durable, not-yet-lifted isolated zone set for a rule version."""
+        return tuple(
+            r.zone_id
+            for r in self.list_zone_isolations(rule_version=rule_version, status="active")
+        )

@@ -130,3 +130,51 @@ class RetractOutcome:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class ZoneIsolationRecord:
+    """Durable lifecycle state of an isolated over-calcination zone for one rule version.
+
+    An active record is the source of truth for enforcement across process restarts
+    (sampling interruption / resume). Isolation stays enforced until an explicit release.
+    """
+
+    rule_version: str
+    zone_id: str
+    status: str  # "active" | "released"
+    reason: str
+    detail_json: str
+    first_batch_key: str
+    first_seen_at: str
+    last_seen_at: str
+    released_at: str | None
+    release_reason: str | None
+    observation_count: int
+    updated_at: str
+
+    def detail(self) -> dict[str, Any]:
+        import json
+
+        try:
+            payload = json.loads(self.detail_json or "{}")
+        except (ValueError, TypeError):
+            payload = {}
+        return payload if isinstance(payload, dict) else {}
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "rule_version": self.rule_version,
+            "zone_id": self.zone_id,
+            "status": self.status,
+            "isolated": self.status == "active",
+            "reason": self.reason,
+            "evidence": self.detail(),
+            "first_batch_key": self.first_batch_key,
+            "first_seen_at": self.first_seen_at,
+            "last_seen_at": self.last_seen_at,
+            "released_at": self.released_at,
+            "release_reason": self.release_reason,
+            "observation_count": self.observation_count,
+            "updated_at": self.updated_at,
+        }

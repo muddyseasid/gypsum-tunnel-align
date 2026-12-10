@@ -70,6 +70,28 @@ dryer_ckpt_store ──────┼──► tunnel_tier_reduce ──┬─�
 
 - `TunnelTierReducer` 仅按 `(zone_id, deck_level)` 维护固定大小的整数状态桶，不保存全量历史明细数组，处理 N 条采样时内存占用保持线性受控。
 
+### 3.7 过烧隔离的反事实强制与持久化生命周期
+
+检测（`calcine_drift_guard`）与强制（编排层 + `zone_isolations` 表）严格分离，保证“报了过烧”不只是报告字段，而是改变汇总与控制流：
+
+1. 批次先做原始定点归约 `raw_batch_snap`，守卫对**本批证据**判定 `batch_drift.isolated_zones`（同批触发、同批剔除，时序与“收到过烧样本”的事件一致）。
+2. 原始整数 delta 照常写入 `deck_commits`/`tier_checkpoints`（审计账本、幂等与精确撤回不变量完全不变），随后把本批检出的隔离 upsert 进 `zone_isolations`（主键 `(rule_version, zone_id)`，状态机 `active → released`，重复观测只刷新证据与计数）。
+3. 阀梯度只累积**剔除隔离温区后的有效批快照**；`SteamValveController` 的全局 L2 范数因此只在健康区之间计算，健康区的 `clip_factor` 与开度更新与对照运行逐位相同。
+4. 响应/状态中的 `tiers` 由 `filter_snapshot_zones(raw_full_snap, active_isolated)` 重建，其整数规范化摘要与“从未收到隔离区样本”的归约快照同 digest、同浮点摘要。
+5. 隔离是粘性的：文件库在中断/重启后由新编排器经同一表恢复活跃集；只有显式 release 才解除。被隔离温区自身的安全降汽由仲裁器经 `SteamValveController.apply_protective_action()` 走独立的保护性通道（夹幅、不进入梯度 L2），不污染健康区对照。
+
+该设计不保存样本明细或全量事件，新增状态仅为每规则每温区一行 + 固定 tier 桶，时延与峰值内存相对基线只增加常数次主键查询与 O(Z·D) 过滤。
+
+### 3.8 干预时机仲裁（`intervention_arbiter`）
+
+仲裁器是纯函数式、确定性的第八领域子包，输入为守卫评估（或 `ZoneEvidence`）+ 规则阈值 + 样本完整度，输出三档动作与证据链：
+
+- **确认过烧**（`assessment.isolated` 或最高/均值排温越限）→ `reduce_steam/critical`，默认 −2.0pct 保护性降汽；即使完整度不足，也以“不可逆煅烧 > 受控提前降汽的湿板风险”优先。
+- **过烧苗头 + 证据不全 + 湿板风险**（最高温进入 `temp_approach_margin_c=3°C` 逼近带、完整度 `<0.75`、均湿高于目标 `≥1.0pct`）→ `wait_for_samples/medium`，保持阀位并写明升级条件（越限 / 风险分 ≥6 / 完整度达标）。
+- **证据充分的升高风险** → `reduce_steam/high`，默认 −0.75pct 小步提前降汽；温度安全但偏湿 → `maintain`，交由既有梯度控制器补汽。
+
+所有阈值集中在 `InterventionPolicy`，决策与隧道级报告均可 `to_dict()`/JSON 序列化且同输入同输出，HTTP `POST /api/v1/dryer/arbitrate` 与 CLI `arbitrate` 提供不提交的探测入口。
+
 ## 4. 二期演进预留钩子（Phase-2 Hooks）
 
 在保持当前 v1 接口与测试完全稳定的前提下，架构为后续演进预留三处扩展边界：

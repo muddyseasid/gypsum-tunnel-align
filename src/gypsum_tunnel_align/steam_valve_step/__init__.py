@@ -5,6 +5,7 @@ from gypsum_tunnel_align.steam_valve_step.api import (
     compute_valve_update_from_snapshot,
 )
 from gypsum_tunnel_align.steam_valve_step.types import (
+    ProtectiveValveAction,
     ValveAccumState,
     ValveRuleMismatchError,
     ValveStepConfig,
@@ -13,6 +14,7 @@ from gypsum_tunnel_align.steam_valve_step.types import (
 )
 
 __all__ = [
+    "ProtectiveValveAction",
     "SteamValveController",
     "ValveAccumState",
     "ValveRuleMismatchError",

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from fractions import Fraction
 import math
+from typing import Sequence
 
 from gypsum_tunnel_align.dryer_ckpt_store.types import DryerRuleVersion
 from gypsum_tunnel_align.steam_valve_step.types import (
+    ProtectiveValveAction,
     ValveAccumState,
     ValveRuleMismatchError,
     ValveStepConfig,
@@ -170,6 +172,41 @@ class SteamValveController:
             clip_factor=clip_factor,
             was_clipped=was_clipped,
             updates=tuple(updates),
+        )
+
+    def apply_protective_action(
+        self,
+        zone_id: str,
+        delta_pct: float,
+        *,
+        action: str = "reduce_steam",
+        urgency: str = "critical",
+        reason: str = "",
+        basis: Sequence[str] = (),
+    ) -> ProtectiveValveAction:
+        """Apply a direct safety valve adjustment for one adjudicated zone.
+
+        The adjustment is clamped to the configured opening bounds and updates the
+        persistent opening for the current rule version. It never folds gradient
+        state and never affects the global L2 clip used by healthy-zone steps.
+        """
+        prev_open = self._openings.get(zone_id, self._config.initial_opening_pct)
+        proposed = prev_open + float(delta_pct)
+        clamped = max(
+            self._config.min_opening_pct,
+            min(self._config.max_opening_pct, proposed),
+        )
+        self._openings[zone_id] = clamped
+        return ProtectiveValveAction(
+            zone_id=zone_id,
+            action=action,
+            urgency=urgency,
+            commanded_delta_pct=float(delta_pct),
+            prev_opening_pct=prev_open,
+            new_opening_pct=clamped,
+            applied_delta_pct=clamped - prev_open,
+            reason=reason,
+            basis=tuple(basis),
         )
 
 
